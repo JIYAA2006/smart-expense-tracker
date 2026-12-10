@@ -1709,6 +1709,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import Tesseract from "tesseract.js";
+import { parseVoiceExpense } from "../utils/expenseInput";
 import {
   PieChart,
   Pie,
@@ -1785,19 +1786,6 @@ const defaultExpense = {
 const defaultSplitForm = { person: "", amount: "", direction: "owes_me", note: "" };
 const defaultBudgetDraft = { category: "Food", amount: "" };
 
-const parseVoiceExpense = (text) => {
-  const numberMatch = text.match(/(\d+(\.\d+)?)/);
-  const amount = numberMatch ? numberMatch[1] : "";
-  const category = suggestCategory(text, text);
-  let description = text
-    .replace(/\b(add|please|spent|spend|rupees|rs|for|on|today|the|an?)\b/gi, "")
-    .replace(/\d+(\.\d+)?/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!description) description = text.trim();
-  return { amount, category, description };
-};
-
 const normalizeDate = (value) => {
   if (!value) return "";
 
@@ -1851,21 +1839,27 @@ const getMoneyValues = (text) => {
 };
 
 const pickReceiptAmount = (lines) => {
-  const totalWords = /(grand\s+total|amount\s+due|total\s+amount|net\s+payable|balance\s+due|bill\s+amount|sub[\s-]?total|subtotal|total\b)/i;
-  const labelCandidates = [];
+  const totalLabels = [
+    /(grand\s+total|amount\s+due|total\s+amount|net\s+payable|balance\s+due|bill\s+amount|amount\s+payable)/i,
+    /\btotal\b/i,
+    /sub[\s-]?total|subtotal/i,
+  ];
 
-  lines.forEach((line, index) => {
-    if (!totalWords.test(line)) return;
-    const values = getMoneyValues([line, lines[index + 1] || ""].join(" "));
-    values.forEach((value) => labelCandidates.push(value));
-  });
-
-  if (labelCandidates.length) {
-    return String(labelCandidates[labelCandidates.length - 1]);
+  for (const label of totalLabels) {
+    const candidates = [];
+    lines.forEach((line, index) => {
+      if (!label.test(line)) return;
+      const currentLineValues = getMoneyValues(line);
+      candidates.push(...(currentLineValues.length
+        ? currentLineValues
+        : getMoneyValues(lines[index + 1] || "")));
+    });
+    if (candidates.length) return String(candidates[candidates.length - 1]);
   }
 
   const bottomValues = lines
     .slice(-12)
+    .filter((line) => !/\b(date|phone|mobile|gst|tax|invoice|cashier|qty|quantity|rate)\b/i.test(line))
     .flatMap((line) => getMoneyValues(line))
     .filter((value) => value >= 1);
 
@@ -1874,6 +1868,7 @@ const pickReceiptAmount = (lines) => {
   }
 
   const allValues = lines
+    .filter((line) => !/\b(date|phone|mobile|gst|tax|invoice|cashier|qty|quantity|rate)\b/i.test(line))
     .flatMap((line) => getMoneyValues(line))
     .filter((value) => value >= 1 && value < 1000000);
 
@@ -1882,39 +1877,37 @@ const pickReceiptAmount = (lines) => {
 
 const preprocessReceiptImage = (file) => {
   return new Promise((resolve, reject) => {
-    const image = new Image();
-    const url = URL.createObjectURL(file);
-
-    const isSupportedFormat = (filename) => {
-      const name = (filename || "").toLowerCase();
-      return /\.(jpe?g|png|gif|bmp|webp)$/.test(name) || name.indexOf(".") === -1;
-    };
-
-    if (!isSupportedFormat(file && file.name)) {
-      URL.revokeObjectURL(url);
+    if (!file || !file.type || !file.type.startsWith("image/")) {
       reject(new Error("Please upload a JPG or PNG"));
       return;
     }
 
-    image.onload = () => {
-      // BUG FIX: HEIC / non-decodable images fire onload but report 0 size.
-      // Guard against a 0x0 canvas, which makes getImageData throw.
-      if (!image.width || !image.height) {
+    const image = new Image();
+    const url = URL.createObjectURL(file);
+
+    const safeReject = (message) => {
+      try {
         URL.revokeObjectURL(url);
-        reject(new Error("Please upload a JPG or PNG"));
+      } catch {
+        // no-op
+      }
+      reject(new Error(message));
+    };
+
+    image.onload = () => {
+      if (!image.width || !image.height) {
+        safeReject("Please upload a JPG or PNG");
         return;
       }
 
-      const scale = Math.min(4, Math.max(2, 1800 / image.width));
+      const scale = Math.min(3, 2400 / Math.max(image.width, image.height));
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(image.width * scale);
       canvas.height = Math.round(image.height * scale);
 
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      // BUG FIX: guard against a null context (e.g. browser can't create a 2D context).
       if (!ctx) {
-        URL.revokeObjectURL(url);
-        reject(new Error("Could not prepare this image for scanning"));
+        safeReject("Could not prepare this image for scanning");
         return;
       }
 
@@ -1923,28 +1916,112 @@ const preprocessReceiptImage = (file) => {
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
 
-        const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        for (let i = 0; i < data.data.length; i += 4) {
-          const avg = data.data[i] * 0.299 + data.data[i + 1] * 0.587 + data.data[i + 2] * 0.114;
-          const contrast = avg > 165 ? 255 : 0;
-          data.data[i] = contrast;
-          data.data[i + 1] = contrast;
-          data.data[i + 2] = contrast;
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        if (!imageData || imageData.width === 0 || imageData.height === 0) {
+          safeReject("Please upload a JPG or PNG");
+          return;
         }
-        ctx.putImageData(data, 0, 0);
+
+        const pixelCount = canvas.width * canvas.height;
+        const luminance = new Uint8Array(pixelCount);
+        const histogram = new Uint32Array(256);
+        for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+          const index = pixel * 4;
+          const value = Math.round(
+            imageData.data[index] * 0.299 +
+            imageData.data[index + 1] * 0.587 +
+            imageData.data[index + 2] * 0.114
+          );
+          luminance[pixel] = value;
+          histogram[value] += 1;
+        }
+
+        const percentile = (fraction) => {
+          const target = Math.floor(pixelCount * fraction);
+          let count = 0;
+          for (let value = 0; value < histogram.length; value += 1) {
+            count += histogram[value];
+            if (count >= target) return value;
+          }
+          return 255;
+        };
+        const low = percentile(0.02);
+        const high = Math.max(low + 1, percentile(0.98));
+        const enhancedHistogram = new Uint32Array(256);
+
+        for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+          const value = Math.max(0, Math.min(255, Math.round(
+            ((luminance[pixel] - low) * 255) / (high - low)
+          )));
+          luminance[pixel] = value;
+          enhancedHistogram[value] += 1;
+          const index = pixel * 4;
+          imageData.data[index] = value;
+          imageData.data[index + 1] = value;
+          imageData.data[index + 2] = value;
+          imageData.data[index + 3] = 255;
+        }
+        ctx.putImageData(imageData, 0, 0);
+
+        let totalLuminance = 0;
+        for (let value = 0; value < enhancedHistogram.length; value += 1) {
+          totalLuminance += value * enhancedHistogram[value];
+        }
+
+        let backgroundWeight = 0;
+        let backgroundLuminance = 0;
+        let threshold = 160;
+        let maxVariance = 0;
+        for (let value = 0; value < enhancedHistogram.length; value += 1) {
+          backgroundWeight += enhancedHistogram[value];
+          if (backgroundWeight === 0) continue;
+          const foregroundWeight = pixelCount - backgroundWeight;
+          if (foregroundWeight === 0) break;
+          backgroundLuminance += value * enhancedHistogram[value];
+          const backgroundMean = backgroundLuminance / backgroundWeight;
+          const foregroundMean = (totalLuminance - backgroundLuminance) / foregroundWeight;
+          const variance = backgroundWeight * foregroundWeight *
+            (backgroundMean - foregroundMean) ** 2;
+          if (variance > maxVariance) {
+            maxVariance = variance;
+            threshold = value;
+          }
+        }
+
+        const binaryCanvas = document.createElement("canvas");
+        binaryCanvas.width = canvas.width;
+        binaryCanvas.height = canvas.height;
+        const binaryContext = binaryCanvas.getContext("2d");
+        if (!binaryContext) {
+          safeReject("Could not prepare this image for scanning");
+          return;
+        }
+        const binaryData = binaryContext.createImageData(canvas.width, canvas.height);
+        for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+          const value = luminance[pixel] > threshold ? 255 : 0;
+          const index = pixel * 4;
+          binaryData.data[index] = value;
+          binaryData.data[index + 1] = value;
+          binaryData.data[index + 2] = value;
+          binaryData.data[index + 3] = 255;
+        }
+        binaryContext.putImageData(binaryData, 0, 0);
+        const variants = [canvas.toDataURL("image/png"), binaryCanvas.toDataURL("image/png")];
+
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // no-op
+        }
+        resolve(variants);
       } catch (err) {
-        URL.revokeObjectURL(url);
-        reject(new Error("Please upload a JPG or PNG"));
+        safeReject("Please upload a JPG or PNG");
         return;
       }
-
-      URL.revokeObjectURL(url);
-      resolve(canvas.toDataURL("image/png"));
     };
 
     image.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error("Could not load receipt image"));
+      safeReject("Could not load receipt image");
     };
 
     image.src = url;
@@ -1965,31 +2042,69 @@ const parseReceiptText = (text) => {
     .map((line) => line.trim())
     .filter(Boolean);
 
-  const merchantLines = lines
-    .filter((line) => !/(invoice|bill|receipt|date|time|gst|tax|phone|mobile|cashier|order|token)/i.test(line))
-    .slice(0, 2);
-  const merchant = (merchantLines.length ? merchantLines : lines.slice(0, 2)).join(" ").trim();
+  // merchant detection: prefer explicit hotel/restaurant keywords in top lines,
+  // otherwise pick the most descriptive top-line (longest, alphabetic)
+  const top = lines.slice(0, 6);
+  const hotelKeywords = /(hotel|lodge|inn|resort|restaurant|cafe|canteen|dhaba|bar|guesthouse|guest house)/i;
+  let merchant = "";
+  const foundKeyword = top.find((l) => hotelKeywords.test(l));
+  if (foundKeyword) {
+    merchant = foundKeyword;
+  } else {
+    const candidate = top
+      .filter((l) => !/(invoice|bill|receipt|gst|tax|phone|mobile|order|cashier)/i.test(l))
+      .filter((l) => /[a-zA-Z]/.test(l))
+      .sort((a, b) => b.length - a.length)[0];
+    merchant = candidate || top[0] || lines[0] || "";
+  }
 
+  // amount detection: prefer explicit labelled totals, else fallback to heuristics
   const totalLineIndex = lines.findIndex((line) =>
-    /(grand\s+total|amount\s+due|total\s+amount|net\s+payable|balance\s+due|bill\s+amount|sub[\s-]?total|total\b)/i.test(line)
+    /(grand\s+total|amount\s+due|total\s+amount|net\s+payable|balance\s+due|bill\s+amount|sub[\s-]?total|subtotal|total\b)/i.test(line)
   );
-  const totalText =
-    totalLineIndex >= 0
-      ? [lines[totalLineIndex], lines[totalLineIndex + 1] || ""].join(" ")
-      : "";
+  const totalText = totalLineIndex >= 0 ? [lines[totalLineIndex], lines[totalLineIndex + 1] || ""].join(" ") : "";
   const totalNumbers = getMoneyValues(totalText);
-  const receiptAmount = totalNumbers.length ? String(totalNumbers[totalNumbers.length - 1]) : pickReceiptAmount(lines);
-  const dateMatch =
-    text.match(/\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b/) ||
-    text.match(/\b(?:19|20)\d{2}[-_/]?\d{2}\d{2}\b/) ||
-    text.match(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/) ||
-    text.match(/\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}\b/i) ||
-    text.match(/\b\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}\b/i);
+  const receiptAmount = totalNumbers.length
+    ? String(totalNumbers[totalNumbers.length - 1])
+    : pickReceiptAmount(lines);
+
+  // date detection: prefer lines containing the word 'date' or obvious date patterns
+  let dateMatch = null;
+  for (const l of lines) {
+    const m =
+      l.match(/\b\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\b/) ||
+      l.match(/\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\b/) ||
+      l.match(/\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}\b/i) ||
+      l.match(/\b\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}\b/i);
+    if (m) {
+      dateMatch = m[0];
+      break;
+    }
+    if (/\bdate\b/i.test(l)) {
+      // try to extract date-like token from the same line
+      const m2 = l.match(/(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{4}[\/-]\d{1,2}[\/-]\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?)[^\n]{0,20}\d{4})/i);
+      if (m2) {
+        dateMatch = m2[0];
+        break;
+      }
+    }
+  }
+
+  // final fallback: search full text for date patterns
+  if (!dateMatch) {
+    const fullMatch =
+      text.match(/\b\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\b/) ||
+      text.match(/\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\b/) ||
+      text.match(/\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}\b/i);
+    if (fullMatch) dateMatch = fullMatch[0];
+  }
+
+  const normalizedDate = dateMatch ? normalizeDate(dateMatch) : "";
 
   return {
     title: merchant,
     amount: receiptAmount,
-    date: dateMatch ? normalizeDate(dateMatch[0]) : "",
+    date: normalizedDate,
     category: merchant || text ? suggestCategory(merchant, text) : "Other",
   };
 };
@@ -2074,14 +2189,14 @@ const request = async (path, options = {}) => {
       headers: { ...authHeaders(), ...(options.headers || {}) },
     });
 
-    if (res.status === 401 || res.status === 403) {
-      // Only treat as a hard logout if we have no token at all, or the
-      // response is a genuine auth rejection. Otherwise surface the error.
-      const tokenPresent = Boolean(localStorage.getItem("token"));
-      if (!tokenPresent) {
-        window.location.href = "/";
-        throw new Error("Login required");
-      }
+    if (res.status === 401) {
+      localStorage.removeItem("token");
+      sessionStorage.setItem("sessionExpired", "true");
+      window.location.href = "/";
+      throw new Error("Your session expired. Please sign in again.");
+    }
+
+    if (res.status === 403) {
       const text = await res.text();
       throw new Error(text || "Not authorized");
     }
@@ -2227,72 +2342,96 @@ const request = async (path, options = {}) => {
     setExpenseForm((current) => ({ ...current, [key]: value }));
   };
 
-  const scanReceipt = async (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
+ const runOcr = async (imageSources) => {
+   let activePass = 0;
+   const worker = await Tesseract.createWorker("eng", 1, {
+     logger: (message) => {
+       if (message.status === "recognizing text") {
+         const progress = (activePass + (message.progress || 0)) / imageSources.length;
+         setReceiptScan((current) => ({
+           ...current,
+           progress: Math.round(progress * 100),
+         }));
+       }
+     },
+   });
 
-    const imageUrl = URL.createObjectURL(file);
-    setReceiptScan({
-      imageUrl,
-      rawText: "",
-      loading: true,
-      error: "",
-      autoFilled: false,
-      progress: 0,
-      parsed: null,
-    });
+   try {
+     const results = [];
+     for (let index = 0; index < imageSources.length; index += 1) {
+       activePass = index;
+       const result = await worker.recognize(imageSources[index]);
+       const text = result?.data?.text || "";
+       const parsed = parseReceiptText(text);
+       const hasTotalLabel = /\b(grand\s+total|amount\s+due|total\s+amount|net\s+payable|balance\s+due|bill\s+amount|total)\b/i.test(text);
+       const score = Number(result?.data?.confidence || 0) +
+         (parsed.amount ? 24 : 0) +
+         (hasTotalLabel ? 12 : 0) +
+         (parsed.title ? 6 : 0) +
+         (parsed.date ? 3 : 0);
+       results.push({ text, score });
+     }
 
-const runOcr = async (imageSource) => {
-      const result = await Tesseract.recognize(imageSource, "eng", {
-        logger: (message) => {
-          if (message.status === "recognizing text") {
-            setReceiptScan((current) => ({
-              ...current,
-              progress: Math.round((message.progress || 0) * 100),
-            }));
-          }
-        },
-      });
-      return result.data.text || "";
-    };
+     return results.reduce((best, result) => result.score > best.score ? result : best).text;
+   } finally {
+     await worker.terminate();
+   }
+ };
 
-    let processedImage;
-    let fallbackUsed = false;
-    try {
-      processedImage = await preprocessReceiptImage(file);
-    } catch (prepErr) {
-      // BUG FIX: if preprocessing fails (HEIC / unsupported / 0x0 image),
-      // fall back to running OCR on the raw file instead of crashing.
-      fallbackUsed = true;
-      processedImage = imageUrl;
-    }
+ const scanReceipt = async (event) => {
+   const file = event.target.files?.[0];
+   if (!file) return;
 
-    try {
-      const rawText = await runOcr(processedImage);
-      const parsed = parseReceiptText(rawText);
-      const hasAutoFill = Boolean(parsed.title || parsed.amount || parsed.date);
+   const imageUrl = URL.createObjectURL(file);
+   setReceiptScan({
+     imageUrl,
+     rawText: "",
+     loading: true,
+     error: "",
+     autoFilled: false,
+     progress: 0,
+     parsed: null,
+   });
+
+   let imageSources = [file];
+   let fallbackUsed = false;
+
+   try {
+     imageSources = [file, ...(await preprocessReceiptImage(file))];
+   } catch {
+     fallbackUsed = true;
+   }
+
+   try {
+     const rawText = await runOcr(imageSources);
+     const parsed = parseReceiptText(rawText) || { title: "", amount: "", date: "", category: "Other" };
+     const hasAutoFill = Boolean(parsed.title || parsed.amount || parsed.date);
+     const hasDetectedText = rawText.trim().length > 0;
+     const missingFields = [];
+     if (!parsed.title) missingFields.push("merchant");
+     if (!parsed.amount) missingFields.push("amount");
 
       setExpenseForm((current) => ({
         ...current,
         title: parsed.title || current.title,
         amount: parsed.amount || current.amount,
-        date: parsed.date || "",
-        category: parsed.category || "Other",
+       date: parsed.date || current.date || "",
+       category: parsed.category || current.category || "Other",
         note: rawText ? `Receipt scan text:\n${rawText}` : current.note,
         source: "receipt_scan",
       }));
 
-setReceiptScan({
+     setReceiptScan({
         imageUrl,
         rawText,
         loading: false,
-        error: fallbackUsed
-          ? "Please upload a JPG or PNG for best results."
-          : rawText.trim()
-            ? parsed.amount && parsed.date
-              ? ""
-              : "Some fields could not be detected. Please fill the blanks manually."
-            : "No readable text was detected. Try a clearer, closer receipt photo.",
+        error: !hasDetectedText
+          ? "No readable text was detected. Try a clearer, closer receipt photo."
+          : missingFields.length
+            ? `Please check the ${missingFields.join(" and ")}; it could not be detected confidently.`
+            : fallbackUsed
+              ? "Image enhancement was unavailable; the original photo was scanned."
+              : "",
         autoFilled: hasAutoFill,
         progress: 100,
         parsed,
@@ -2364,14 +2503,22 @@ setReceiptScan({
       const transcript = event.results[0][0].transcript;
       setVoiceTranscript(transcript);
       const parsed = parseVoiceExpense(transcript);
-      setExpenseForm((current) => ({
-        ...current,
-        title: parsed.description || current.title,
-        amount: parsed.amount || current.amount,
-        category: parsed.category || current.category,
+      const voiceExpense = {
+        ...defaultExpense,
+        title: parsed.description || `${parsed.category} expense`,
+        amount: parsed.amount,
+        category: parsed.category,
+        note: `Voice entry: ${transcript}`,
         source: "voice",
-      }));
-      showToast("Voice captured — please verify before saving");
+      };
+      setExpenseForm(voiceExpense);
+
+      if (parsed.shouldSave && parsed.amount && Number(parsed.amount) > 0) {
+        showToast("Adding the expense from your voice command");
+        void saveExpense(voiceExpense);
+      } else {
+        showToast("Voice captured — say an amount and “add expense” to save automatically; category is optional");
+      }
     };
 
     recognition.onerror = () => {
@@ -2381,7 +2528,12 @@ setReceiptScan({
 
     recognition.onend = () => setVoiceListening(false);
 
-    recognition.start();
+    try {
+      recognition.start();
+    } catch {
+      setVoiceListening(false);
+      showToast("Microphone could not be started. Check browser microphone permissions.", "error");
+    }
   };
 
   const updateRecurringForm = (key, value) => {
@@ -2508,30 +2660,29 @@ setReceiptScan({
     showToast("PDF report opened. Choose Save as PDF.");
   };
 
-  const addExpense = async (event) => {
-    event.preventDefault();
+  const saveExpense = async (form) => {
     try {
       await request("/api/expenses", {
         method: "POST",
         body: JSON.stringify({
-          ...expenseForm,
-          amount: Number(expenseForm.amount),
-          dueDate: expenseForm.dueDate || null,
-          source: expenseForm.source || "manual",
+          ...form,
+          amount: Number(form.amount),
+          dueDate: form.dueDate || null,
+          source: form.source || "manual",
         }),
       });
 
       let toastMessage = "Expense added";
       let toastType = "success";
 
-      const cat = expenseForm.category;
+      const cat = form.category;
       const budgetAmount = budgets[cat];
       if (budgetAmount) {
         const monthKey = today().substring(0, 7);
         const spentBefore = expenses
           .filter((e) => e.category === cat && e.date && e.date.startsWith(monthKey))
           .reduce((sum, e) => sum + Number(e.amount || 0), 0);
-        const spentAfter = spentBefore + Number(expenseForm.amount);
+        const spentAfter = spentBefore + Number(form.amount);
         const pct = Math.round((spentAfter / Number(budgetAmount)) * 100);
         if (pct >= 100) {
           toastMessage = `Expense added — you've crossed 100% of your ${cat} budget!`;
@@ -2542,15 +2693,15 @@ setReceiptScan({
         }
       }
 
-      if (expenseForm.splitWithName && expenseForm.splitAmount) {
+      if (form.splitWithName && form.splitAmount) {
         setSplits((current) => [
           ...current,
           {
             id: Date.now(),
-            person: expenseForm.splitWithName,
-            amount: Number(expenseForm.splitAmount),
+            person: form.splitWithName,
+            amount: Number(form.splitAmount),
             direction: "owes_me",
-            note: `Split from "${expenseForm.title}"`,
+            note: `Split from "${form.title}"`,
             date: today(),
           },
         ]);
@@ -2563,7 +2714,14 @@ setReceiptScan({
       loadAll();
     } catch (err) {
       showToast(err.message || "Add failed", "error");
+      return false;
     }
+    return true;
+  };
+
+  const addExpense = (event) => {
+    event.preventDefault();
+    return saveExpense(expenseForm);
   };
 
   const deleteExpense = async (id) => {
@@ -3259,15 +3417,20 @@ setReceiptScan({
                       />
                     </label>
                     {voiceSupported && (
-                      <button
-                        type="button"
-                        className="btn ghost"
-                        style={{ marginLeft: 8 }}
-                        onClick={startVoiceInput}
-                        disabled={voiceListening}
-                      >
-                        {voiceListening ? "🎤 Listening..." : "🎤 Speak Expense"}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          style={{ marginLeft: 8 }}
+                          onClick={startVoiceInput}
+                          disabled={voiceListening}
+                        >
+                          {voiceListening ? "🎤 Listening..." : "🎤 Speak Expense"}
+                        </button>
+                        <div className="muted" style={{ marginTop: 8 }}>
+                          Say “Add expense” with any amount to save automatically. Add a category if you want; otherwise it defaults to Other.
+                        </div>
+                      </>
                     )}
                     {voiceTranscript && (
                       <div className="muted" style={{ marginTop: 8 }}>Heard: "{voiceTranscript}"</div>

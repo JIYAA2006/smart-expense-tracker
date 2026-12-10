@@ -4,7 +4,11 @@ const Login = () => {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(() => {
+    if (sessionStorage.getItem("sessionExpired") !== "true") return "";
+    sessionStorage.removeItem("sessionExpired");
+    return "Your session expired. Please sign in again.";
+  });
   const [isRegister, setIsRegister] = useState(false);
 
   const handleSubmit = async (e) => {
