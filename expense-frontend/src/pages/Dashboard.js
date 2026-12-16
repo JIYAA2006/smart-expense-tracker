@@ -2072,8 +2072,8 @@ const parseReceiptText = (text) => {
   let dateMatch = null;
   for (const l of lines) {
     const m =
-      l.match(/\b\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\b/) ||
-      l.match(/\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\b/) ||
+      l.match(/\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b/) ||
+      l.match(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/) ||
       l.match(/\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}\b/i) ||
       l.match(/\b\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4}\b/i);
     if (m) {
@@ -2082,7 +2082,7 @@ const parseReceiptText = (text) => {
     }
     if (/\bdate\b/i.test(l)) {
       // try to extract date-like token from the same line
-      const m2 = l.match(/(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{4}[\/-]\d{1,2}[\/-]\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?)[^\n]{0,20}\d{4})/i);
+      const m2 = l.match(/(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?)[^\n]{0,20}\d{4})/i);
       if (m2) {
         dateMatch = m2[0];
         break;
@@ -2093,8 +2093,8 @@ const parseReceiptText = (text) => {
   // final fallback: search full text for date patterns
   if (!dateMatch) {
     const fullMatch =
-      text.match(/\b\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\b/) ||
-      text.match(/\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\b/) ||
+      text.match(/\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b/) ||
+      text.match(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/) ||
       text.match(/\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+\d{4}\b/i);
     if (fullMatch) dateMatch = fullMatch[0];
   }
